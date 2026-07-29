@@ -6,7 +6,6 @@
 #include <netinet/ip.h>      // struct iphdr
 #include <netinet/udp.h>     // struct udphdr
 #include <poll.h>            // poll
-#include <sys/mman.h>        // mmap
 #include <sys/uio.h>         // struct iovec
 #include <assert.h>
 #include <unistd.h>
@@ -19,40 +18,46 @@
 #include "arp.h"
 #include "uint_map.h"
 #include "xdp_loader.h"
+#include "shared_umem.h"
+#include "../common/xdp_filter_abi.h"
 
 #define TESTING_ENABLE_ASSERTIONS 1
 #include "syscall_macro.h"
 
 struct xsk_queue {
     struct xsk_ring_prod tx;
-    struct xsk_ring_cons comp;
-    struct xsk_ring_prod fill;
     struct xsk_ring_cons rx;
     struct xsk_socket* socket;
-    struct xsk_umem* umem;
+    struct xsk_shared_umem* su;
     void* buffer;
     int fd;
-    uint32_t queue = 0;
+    uint32_t slot;
+    bool bound;
+    uint32_t queue;
     uint32_t ifindex;
     interface_xdp_state* xdp_state;
     char smac[ETH_ALEN];
-    uint32_t saddr = 0;
-    uint16_t sport = 0;
-    uint32_t daddr = 0;
-    uint16_t dport = 0;
-    uint32_t bind_ip = 0;
-    int status_flags = 0;
-    int queue_length = 16;
-    int buffer_size = 0;
-    uint32_t next_frame = 0;
+    uint32_t saddr;
+    uint16_t sport;
+    uint32_t daddr;
+    uint16_t dport;
+    uint32_t bind_ip;
+    int status_flags;
 };
 
-static uint_map<xsk_queue> fd_to_xsk = {};
+static uint_map<xsk_queue*> fd_to_xsk = {};
 
 struct filter_bind_addr {
     uint32_t ip;
     uint16_t port;
+    uint16_t queue;
 };
+
+static xsk_queue* find_xsk(int fd)
+{
+    xsk_queue** entry = map_find(&fd_to_xsk, fd);
+    return (entry == NULL) ? NULL : *entry;
+}
 
 static uint32_t checksum_nofold(void* data, size_t len, uint32_t sum)
 {
@@ -80,12 +85,16 @@ static uint16_t checksum_fold(void* data, size_t len, uint32_t sum)
 	return ~sum;
 }
 
-static void release_tx(xsk_queue* xsk)
+static void release_tx(struct xsk_shared_umem* su)
 {
     uint32_t idx = 0;
-    int completed = xsk_ring_cons__peek(&xsk->comp, xsk->queue_length, &idx);
+    int completed = xsk_ring_cons__peek(&su->comp, su->queue_length, &idx);
+    for (int i = 0; i < completed; i += 1) {
+        su->tx_free[su->tx_free_top] = *xsk_ring_cons__comp_addr(&su->comp, idx + i);
+        su->tx_free_top += 1;
+    }
     if (completed > 0) {
-        xsk_ring_cons__release(&xsk->comp, completed);
+        xsk_ring_cons__release(&su->comp, completed);
     }
 }
 
@@ -154,19 +163,17 @@ int xdp_socket(int socket_family, int socket_type, int protocol, const struct xd
         return -1;
     }
 
-    xsk_queue xsk{};
-
-    if (inet_pton(AF_INET, config->iface_ip, &xsk.saddr) != 1) {
+    uint32_t saddr = 0;
+    if (inet_pton(AF_INET, config->iface_ip, &saddr) != 1) {
         fprintf(stderr, "Invalid IP address format: %s\n", config->iface_ip);
         return -1;
     }
 
-    int buffer_size = XSK_UMEM__DEFAULT_FRAME_SIZE * config->queue_length * 2;
-    xsk.buffer = mmap(NULL, buffer_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    assert(xsk.buffer != MAP_FAILED);
-
-    const struct xsk_umem_config ucfg = { .fill_size = config->queue_length, .comp_size = config->queue_length, .frame_size = XSK_UMEM__DEFAULT_FRAME_SIZE };
-    SYSCALL(xsk_umem__create(&xsk.umem, xsk.buffer, buffer_size, &xsk.fill, &xsk.comp, &ucfg));
+    if (config->queue >= XDP_FILTER_MAX_QUEUE_IDS || config->queue_length == 0 || (config->queue_length & (config->queue_length - 1)) != 0) {
+        fprintf(stderr, "Queue must be below %u and queue_length a power of two\n", XDP_FILTER_MAX_QUEUE_IDS);
+        errno = EINVAL;
+        return -1;
+    }
 
     struct ifaddrs* ifaddr;
     SYSCALL(getifaddrs(&ifaddr));
@@ -175,7 +182,7 @@ int xdp_socket(int socket_family, int socket_type, int protocol, const struct xd
     bool ifname_found = false;
     // Get ifname from ip
     for (struct ifaddrs* ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
-        if (ifa->ifa_addr != NULL && ifa->ifa_addr->sa_family == AF_INET && xsk.saddr == ((struct sockaddr_in*)ifa->ifa_addr)->sin_addr.s_addr) {
+        if (ifa->ifa_addr != NULL && ifa->ifa_addr->sa_family == AF_INET && saddr == ((struct sockaddr_in*)ifa->ifa_addr)->sin_addr.s_addr) {
             strncpy(ifname, ifa->ifa_name, IF_NAMESIZE);
             ifname_found = true;
             break;
@@ -184,64 +191,84 @@ int xdp_socket(int socket_family, int socket_type, int protocol, const struct xd
 
     if (!ifname_found) {
         fprintf(stderr, "Interface name could not be found from ip: %s\n", config->iface_ip);
+        freeifaddrs(ifaddr);
         return -1;
     }
 
     // Use ifname to find mac address
+    char smac[ETH_ALEN] = {0};
+    uint32_t ifindex = 0;
     for (struct ifaddrs* ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
         if (!strcmp(ifa->ifa_name, ifname) && ifa->ifa_addr != NULL && ifa->ifa_addr->sa_family == AF_PACKET) {
             struct sockaddr_ll* lladdr = (struct sockaddr_ll*)ifa->ifa_addr;
             assert(lladdr->sll_halen == ETH_ALEN);
-            memcpy(xsk.smac, lladdr->sll_addr, ETH_ALEN);
-            xsk.ifindex = lladdr->sll_ifindex;
+            memcpy(smac, lladdr->sll_addr, ETH_ALEN);
+            ifindex = lladdr->sll_ifindex;
             break;
         }
     }
 
     freeifaddrs(ifaddr);
 
+    struct xsk_shared_umem* su = shared_umem_find_or_create(ifindex, config->queue, config->queue_length);
+    if (su == NULL) {
+        return -1;
+    }
+
+    int slot = shared_umem_alloc_slot(su);
+    if (slot < 0) {
+        fprintf(stderr, "Queue %u already has %u sockets\n", config->queue, XDP_FILTER_MAX_SOCKS_PER_QUEUE);
+        return -1;
+    }
+
+    struct xsk_queue* xsk = (struct xsk_queue*)calloc(1, sizeof(*xsk));
+    assert(xsk != NULL);
+
+    xsk->su = su;
+    xsk->buffer = su->buffer;
+    xsk->slot = slot;
+    xsk->queue = config->queue;
+    xsk->ifindex = ifindex;
+    xsk->saddr = saddr;
+    memcpy(xsk->smac, smac, ETH_ALEN);
+
     const struct xsk_socket_config scfg = { .rx_size = config->queue_length,
                                             .tx_size = config->queue_length,
                                             .libbpf_flags = XSK_LIBXDP_FLAGS__INHIBIT_PROG_LOAD, // don't load default xdp program
                                             .xdp_flags = config->xdp_flags,
                                             .bind_flags = XDP_USE_NEED_WAKEUP };
-    SYSCALL(xsk_socket__create(&xsk.socket, ifname, config->queue, xsk.umem, &xsk.rx, &xsk.tx, &scfg));
-    xsk.fd = xsk_socket__fd(xsk.socket);
-
-    uint32_t idx = 0;
-    uint32_t cnt = xsk_ring_prod__reserve(&xsk.fill, config->queue_length, &idx);
-    if (idx != 0 || cnt != config->queue_length) {
-        fprintf(stderr, "Error: RX fill ring failed: %u %u\n", cnt, idx);
+    if (xsk_socket__create_shared(&xsk->socket, ifname, config->queue, su->umem, &xsk->rx, &xsk->tx, &su->fill, &su->comp, &scfg) != 0) {
+        fprintf(stderr, "Failed to create xsk socket on %s queue %u\n", ifname, config->queue);
+        free(xsk);
+        shared_umem_free_slot(su, ifindex, config->queue, slot);
         return -1;
     }
-    // fill ring is second half of umem
-    uint64_t reladdr = XSK_UMEM__DEFAULT_FRAME_SIZE * config->queue_length;
-    for (size_t i = 0; i < config->queue_length; i += 1) {
-        *xsk_ring_prod__fill_addr(&xsk.fill, i) = reladdr;
-        reladdr += XSK_UMEM__DEFAULT_FRAME_SIZE;
-    }
-    xsk_ring_prod__submit(&xsk.fill, config->queue_length);
+    xsk->fd = xsk_socket__fd(xsk->socket);
 
-    xsk.queue = config->queue;
-    xsk.queue_length = config->queue_length;
-    xsk.buffer_size = buffer_size;
-
-    xsk.xdp_state = load_xdp_filter(xsk.ifindex);
-    if (xsk.xdp_state == NULL) {
+    xsk->xdp_state = load_xdp_filter(ifindex);
+    if (xsk->xdp_state == NULL) {
         fprintf(stderr, "Failed to load XDP filter for %s\n", ifname);
+        xsk_socket__delete(xsk->socket);
+        free(xsk);
+        shared_umem_free_slot(su, ifindex, config->queue, slot);
         return -1;
     }
 
-    map_insert_or_assign(&fd_to_xsk, xsk.fd, &xsk);
-    return xsk.fd;
+    map_insert_or_assign(&fd_to_xsk, xsk->fd, &xsk);
+    return xsk->fd;
 }
 
 int xdp_bind(int sockfd, const struct sockaddr* addr, socklen_t addrlen)
 {
-    xsk_queue* xsk = map_find(&fd_to_xsk, sockfd);
+    xsk_queue* xsk = find_xsk(sockfd);
 
     if (xsk == NULL) {
         return bind(sockfd, addr, addrlen);
+    }
+
+    if (xsk->bound) {
+        errno = EINVAL;
+        return -1;
     }
 
     struct filter_bind_addr bind_addr = {0};
@@ -250,29 +277,35 @@ int xdp_bind(int sockfd, const struct sockaddr* addr, socklen_t addrlen)
         struct sockaddr_in* sin = (struct sockaddr_in*)addr;
         bind_addr.ip = sin->sin_addr.s_addr;
         bind_addr.port = sin->sin_port;
-        xsk->bind_ip = sin->sin_addr.s_addr;
-        xsk->sport = sin->sin_port;
+        bind_addr.queue = xsk->queue;
     } else {
         return -1;
     }
 
-    if (bpf_map_update_elem(xsk->xdp_state->xsk_map_fd, &xsk->queue, &xsk->fd, BPF_ANY) < 0) {
+    uint32_t map_index = xsk->queue * XDP_FILTER_MAX_SOCKS_PER_QUEUE + xsk->slot;
+    if (bpf_map_update_elem(xsk->xdp_state->xsk_map_fd, &map_index, &xsk->fd, BPF_ANY) < 0) {
         fprintf(stderr, "Failed to update xsk map\n");
         return -1;
     }
 
-    uint8_t value = 1;
-    if (bpf_map_update_elem(xsk->xdp_state->bind_map_fd, &bind_addr, &value, BPF_ANY) < 0) {
-        fprintf(stderr, "Failed to update bind map\n");
+    uint32_t slot = xsk->slot;
+    if (bpf_map_update_elem(xsk->xdp_state->bind_map_fd, &bind_addr, &slot, BPF_NOEXIST) < 0) {
+        if (errno == EEXIST) {
+            errno = EADDRINUSE;
+        }
         return -1;
     }
+
+    xsk->bound = true;
+    xsk->bind_ip = bind_addr.ip;
+    xsk->sport = bind_addr.port;
 
     return 0;
 }
 
 int xdp_connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen)
 {
-    xsk_queue* xsk = map_find(&fd_to_xsk, sockfd);
+    xsk_queue* xsk = find_xsk(sockfd);
 
     if (xsk == NULL) {
         return connect(sockfd, addr, addrlen);
@@ -286,7 +319,7 @@ int xdp_connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen)
 
 ssize_t xdp_sendmsg(int sockfd, const struct msghdr* msg, int flags)
 {
-    xsk_queue* xsk = map_find(&fd_to_xsk, sockfd);
+    xsk_queue* xsk = find_xsk(sockfd);
 
     if (xsk == NULL) {
         return sendmsg(sockfd, msg, flags);
@@ -318,9 +351,18 @@ ssize_t xdp_sendmsg(int sockfd, const struct msghdr* msg, int flags)
         return -1;
     }
 
-    release_tx(xsk);
-    const uint64_t frame_offset = xsk->next_frame * XSK_UMEM__DEFAULT_FRAME_SIZE;
-    xsk->next_frame = (xsk->next_frame + 1) % xsk->queue_length;
+    struct xsk_shared_umem* su = xsk->su;
+
+    su_lock(su);
+    release_tx(su);
+    if (su->tx_free_top == 0) {
+        su_unlock(su);
+        errno = EAGAIN;
+        return -1;
+    }
+    su->tx_free_top -= 1;
+    const uint64_t frame_offset = su->tx_free[su->tx_free_top];
+    su_unlock(su);
 
     void* data = xsk_umem__get_data(xsk->buffer, frame_offset);
 
@@ -339,12 +381,17 @@ ssize_t xdp_sendmsg(int sockfd, const struct msghdr* msg, int flags)
         return size;
     }
 
+    su_lock(su);
+    su->tx_free[su->tx_free_top] = frame_offset;
+    su->tx_free_top += 1;
+    su_unlock(su);
+
     return -1;
 }
 
 int xdp_sendmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flags)
 {
-    if (map_find(&fd_to_xsk, sockfd) == NULL) {
+    if (find_xsk(sockfd) == NULL) {
         return sendmmsg(sockfd, msgvec, vlen, flags);
     }
 
@@ -384,7 +431,7 @@ ssize_t xdp_send(int sockfd, const void* buf, size_t size, int flags)
 
 ssize_t xdp_recvmsg(int sockfd, struct msghdr* msg, int flags)
 {
-    xsk_queue* xsk = map_find(&fd_to_xsk, sockfd);
+    xsk_queue* xsk = find_xsk(sockfd);
 
     if (xsk == NULL) {
         return recvmsg(sockfd, msg, flags);
@@ -447,17 +494,19 @@ ssize_t xdp_recvmsg(int sockfd, struct msghdr* msg, int flags)
     // TODO: msg_control
     msg->msg_controllen = 0;
 
-    if (xsk_ring_prod__reserve(&xsk->fill, 1, &idx) == 1) {
-        *xsk_ring_prod__fill_addr(&xsk->fill, idx) = addr;
-        xsk_ring_prod__submit(&xsk->fill, 1);
+    su_lock(xsk->su);
+    if (xsk_ring_prod__reserve(&xsk->su->fill, 1, &idx) == 1) {
+        *xsk_ring_prod__fill_addr(&xsk->su->fill, idx) = addr;
+        xsk_ring_prod__submit(&xsk->su->fill, 1);
     }
+    su_unlock(xsk->su);
 
     return copied;
 }
 
 int xdp_recvmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flags, struct timespec* timeout)
 {
-    if (map_find(&fd_to_xsk, sockfd) == NULL) {
+    if (find_xsk(sockfd) == NULL) {
         return recvmmsg(sockfd, msgvec, vlen, flags, timeout);
     }
 
@@ -509,34 +558,33 @@ ssize_t xdp_recv(int sockfd, void* buf, size_t size, int flags)
 
 int xdp_close(int fd)
 {
-    xsk_queue* xsk = map_find(&fd_to_xsk, fd);
+    xsk_queue* xsk = find_xsk(fd);
 
     if (xsk == NULL) {
         return close(fd);
     }
 
-    struct filter_bind_addr key = {0};
-    key.ip = xsk->bind_ip;
-    key.port = xsk->sport;
-    bpf_map_delete_elem(xsk->xdp_state->bind_map_fd, &key);
+    if (xsk->bound) {
+        struct filter_bind_addr key = {0};
+        key.ip = xsk->bind_ip;
+        key.port = xsk->sport;
+        key.queue = xsk->queue;
+        bpf_map_delete_elem(xsk->xdp_state->bind_map_fd, &key);
 
-    bpf_map_delete_elem(xsk->xdp_state->xsk_map_fd, &xsk->queue);
-
-    release_xdp_filter(xsk->ifindex);
+        uint32_t map_index = xsk->queue * XDP_FILTER_MAX_SOCKS_PER_QUEUE + xsk->slot;
+        bpf_map_delete_elem(xsk->xdp_state->xsk_map_fd, &map_index);
+    }
 
     if (xsk->socket != NULL) {
         xsk_socket__delete(xsk->socket);
     }
 
-    if (xsk->umem != NULL) {
-        xsk_umem__delete(xsk->umem);
-    }
+    shared_umem_free_slot(xsk->su, xsk->ifindex, xsk->queue, xsk->slot);
 
-    if (xsk->buffer != NULL) {
-        munmap(xsk->buffer, xsk->buffer_size);
-    }
+    release_xdp_filter(xsk->ifindex);
 
     map_erase(&fd_to_xsk, fd);
+    free(xsk);
 
     return 0;
 }
@@ -547,7 +595,7 @@ int xdp_fcntl(int fd, int cmd, ...)
     va_list args;
     va_start(args, cmd);
 
-    xsk_queue* xsk = map_find(&fd_to_xsk, fd);
+    xsk_queue* xsk = find_xsk(fd);
 
     if (xsk == NULL) {
         switch (cmd) {
@@ -605,7 +653,7 @@ int xdp_fcntl(int fd, int cmd, ...)
 
 int xdp_getsockopt(int sockfd, int level, int optname, void* optval, socklen_t* optlen)
 {
-    if (map_find(&fd_to_xsk, sockfd) == NULL) {
+    if (find_xsk(sockfd) == NULL) {
         return getsockopt(sockfd, level, optname, optval, optlen);
     }
 
@@ -614,7 +662,7 @@ int xdp_getsockopt(int sockfd, int level, int optname, void* optval, socklen_t* 
 
 int xdp_setsockopt(int sockfd, int level, int optname, const void* optval, socklen_t optlen)
 {
-    if (map_find(&fd_to_xsk, sockfd) == NULL) {
+    if (find_xsk(sockfd) == NULL) {
         return setsockopt(sockfd, level, optname, optval, optlen);
     }
 

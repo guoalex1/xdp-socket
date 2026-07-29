@@ -12,12 +12,13 @@ struct xdp_socket_config {
     const char* iface_ip;
     uint32_t queue;
     uint16_t xdp_flags;
-    uint32_t queue_length;
+    uint32_t queue_length; // must be a power of two
 };
 
-// Sets default values for xdp_flags and queue_length
+// Sets default values for queue, xdp_flags and queue_length
 void xdp_init_config(struct xdp_socket_config* config);
 
+// Sockets on the same (interface, queue) share the queue's umem
 int xdp_socket(int socket_family, int socket_type, int protocol, const struct xdp_socket_config* config);
 
 int xdp_bind(int sockfd, const struct sockaddr* addr, socklen_t addrlen);
