@@ -5,7 +5,7 @@
 #include <linux/ip.h>
 #include <linux/udp.h>
 
-#define DEFAULT_QUEUE_IDS 64
+#include "../common/xdp_filter_abi.h"
 
 #ifndef IPPROTO_UDP
 #define IPPROTO_UDP 17
@@ -19,21 +19,20 @@ struct {
 	__uint(type, BPF_MAP_TYPE_XSKMAP);
 	__uint(key_size, sizeof(int));
 	__uint(value_size, sizeof(int));
-	__uint(max_entries, DEFAULT_QUEUE_IDS);
-    __uint(pinning, LIBBPF_PIN_BY_NAME);
+	__uint(max_entries, XDP_FILTER_MAX_QUEUE_IDS * XDP_FILTER_MAX_SOCKS_PER_QUEUE);
 } xsk_map SEC(".maps");
 
 struct bind_addr {
     __u32 ip;
     __u16 port;
+    __u16 queue;
 };
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 1024);
     __type(key, struct bind_addr);
-    __type(value, __u8); // use as flag
-    __uint(pinning, LIBBPF_PIN_BY_NAME);
+    __type(value, __u32);
 } bind_addr_map SEC(".maps");
 
 SEC("xdp")
@@ -69,21 +68,22 @@ int xdp_xsk_filter(struct xdp_md* ctx)
     struct bind_addr bind_addr_key = {0};
     bind_addr_key.ip = iph->daddr;
     bind_addr_key.port = udph->dest;
+    bind_addr_key.queue = ctx->rx_queue_index;
 
-    void* lookup_result = bpf_map_lookup_elem(&bind_addr_map, &bind_addr_key);
+    __u32* slot = bpf_map_lookup_elem(&bind_addr_map, &bind_addr_key);
 
-    if (!lookup_result) {
+    if (!slot) {
         bind_addr_key.ip = INADDR_ANY;
-        lookup_result = bpf_map_lookup_elem(&bind_addr_map, &bind_addr_key);
+        slot = bpf_map_lookup_elem(&bind_addr_map, &bind_addr_key);
     }
 
-    if (!lookup_result) {
+    if (!slot) {
         return XDP_PASS;
     }
 
-    int ret = bpf_redirect_map(&xsk_map, ctx->rx_queue_index, XDP_PASS);
+    __u32 index = ctx->rx_queue_index * XDP_FILTER_MAX_SOCKS_PER_QUEUE + *slot;
 
-    return ret;
+    return bpf_redirect_map(&xsk_map, index, XDP_PASS);
 }
 
 char _license[] SEC("license") = "GPL";

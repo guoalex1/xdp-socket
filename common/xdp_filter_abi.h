@@ -1,0 +1,7 @@
+#ifndef XDP_FILTER_ABI_H
+#define XDP_FILTER_ABI_H 1
+
+#define XDP_FILTER_MAX_QUEUE_IDS       64
+#define XDP_FILTER_MAX_SOCKS_PER_QUEUE 8
+
+#endif
