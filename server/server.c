@@ -44,9 +44,9 @@ int main(int argc, char** argv)
     }
 
     struct xdp_socket_config cfg;
+    xdp_init_config(&cfg);
     cfg.iface_ip = iface_ip;
     cfg.queue = queue;
-    xdp_init_config(&cfg);
 
     int sockfd = xdp_socket(AF_XDP, SOCK_DGRAM, 0, &cfg);
 
