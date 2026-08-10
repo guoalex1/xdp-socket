@@ -236,7 +236,7 @@ int xdp_socket(int socket_family, int socket_type, int protocol, const struct xd
                                             .tx_size = config->queue_length,
                                             .libbpf_flags = XSK_LIBXDP_FLAGS__INHIBIT_PROG_LOAD, // don't load default xdp program
                                             .xdp_flags = config->xdp_flags,
-                                            .bind_flags = XDP_USE_NEED_WAKEUP };
+                                            .bind_flags = XDP_USE_NEED_WAKEUP | XDP_COPY };
     if (xsk_socket__create_shared(&xsk->socket, ifname, config->queue, su->umem, &xsk->rx, &xsk->tx, &su->fill, &su->comp, &scfg) != 0) {
         fprintf(stderr, "Failed to create xsk socket on %s queue %u\n", ifname, config->queue);
         free(xsk);
