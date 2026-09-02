@@ -28,7 +28,6 @@ void shared_umem_free_slot(struct xsk_shared_umem* su, uint32_t ifindex, uint32_
 static inline void su_lock(struct xsk_shared_umem* su)
 {
     while (__atomic_test_and_set(&su->lock, __ATOMIC_ACQUIRE)) {
-        __builtin_ia32_pause();
     }
 }
 
