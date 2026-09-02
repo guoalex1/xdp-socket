@@ -6,7 +6,7 @@ SRC = xdp_filter.c
 ifdef LIBXDP_OBJECT_PATH
     INSTALL_DIR = $(LIBXDP_OBJECT_PATH)
 else
-    INSTALL_DIR = /usr/local/lib/bpf
+    INSTALL_DIR = $(or $(shell pkg-config --variable=libdir libxdp 2>/dev/null),/usr/local/lib)/bpf
 endif
 
 all: $(OBJ)
