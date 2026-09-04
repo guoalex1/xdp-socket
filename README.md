@@ -118,7 +118,7 @@ https://github.com/guoalex1/benchmarks/tree/xdp-sockets extends [aeron-io/benchm
 
 Build the package and unpack it on both hosts:
 ```sh
-cd ~/benchmarks && ./gradlew deployTar
+cd ~/aeron-benchmarks && ./gradlew deployTar
 mkdir -p ~/benchmarks-run && tar xf build/distributions/benchmarks.tar -C ~/benchmarks-run
 ```
 
