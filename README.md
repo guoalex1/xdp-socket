@@ -99,6 +99,8 @@ AERON_CONDUCTOR_IDLE_STRATEGY=spin \
 ~/aeron/cppbuild/Release/binaries/aeronmd_s
 ```
 
+The `xdp-queue` URI parameter (default: 0) selects the NIC queue, e.g. `aeron:udp?endpoint=<ip>:<port>|xdp-queue=1`. The NIC must steer the channel's traffic to that queue (`sudo ethtool -N <iface> flow-type udp4 dst-ip <ip> dst-port <port> action <queue>`)
+
 Run the server on one host:
 ```sh
 ~/aeron/cppbuild/Release/binaries/cpong \
