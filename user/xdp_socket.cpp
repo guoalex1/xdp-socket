@@ -429,37 +429,8 @@ ssize_t xdp_send(int sockfd, const void* buf, size_t size, int flags)
     return xdp_sendto(sockfd, buf, size, flags, nullptr, 0);
 }
 
-ssize_t xdp_recvmsg(int sockfd, struct msghdr* msg, int flags)
+static size_t copy_rx_frame(void* data, struct msghdr* msg)
 {
-    xsk_queue* xsk = find_xsk(sockfd);
-
-    if (xsk == NULL) {
-        return recvmsg(sockfd, msg, flags);
-    }
-
-    if (msg == nullptr) {
-        errno = EFAULT;
-        return -1;
-    }
-
-    if (!((flags & MSG_DONTWAIT) || (xsk->status_flags & O_NONBLOCK))) {
-        struct pollfd fds = { xsk->fd, POLLIN };
-        poll(&fds, 1, -1);
-    }
-
-    uint32_t idx;
-    uint32_t n = xsk_ring_cons__peek(&xsk->rx, 1, &idx);
-    if (n < 1) {
-        errno = EAGAIN;
-        return -1;
-    }
-
-    const struct xdp_desc* desc = xsk_ring_cons__rx_desc(&xsk->rx, idx);
-    uint64_t addr = xsk_umem__add_offset_to_addr(desc->addr);
-    void* data = xsk_umem__get_data(xsk->buffer, addr);
-    addr = xsk_umem__extract_addr(desc->addr);
-    xsk_ring_cons__release(&xsk->rx, 1);
-
     // XDP filter guarantees IPv4 UDP packets
     struct ethhdr* eth = (struct ethhdr*)data;
     struct iphdr* iph = (struct iphdr*)(eth + 1);
@@ -494,19 +465,35 @@ ssize_t xdp_recvmsg(int sockfd, struct msghdr* msg, int flags)
     // TODO: msg_control
     msg->msg_controllen = 0;
 
-    su_lock(xsk->su);
-    if (xsk_ring_prod__reserve(&xsk->su->fill, 1, &idx) == 1) {
-        *xsk_ring_prod__fill_addr(&xsk->su->fill, idx) = addr;
-        xsk_ring_prod__submit(&xsk->su->fill, 1);
-    }
-    su_unlock(xsk->su);
-
     return copied;
+}
+
+ssize_t xdp_recvmsg(int sockfd, struct msghdr* msg, int flags)
+{
+    if (find_xsk(sockfd) == NULL) {
+        return recvmsg(sockfd, msg, flags);
+    }
+
+    if (msg == nullptr) {
+        errno = EFAULT;
+        return -1;
+    }
+
+    struct mmsghdr m = {};
+    m.msg_hdr = *msg;
+    if (xdp_recvmmsg(sockfd, &m, 1, flags, nullptr) != 1) {
+        return -1;
+    }
+
+    *msg = m.msg_hdr;
+    return m.msg_len;
 }
 
 int xdp_recvmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flags, struct timespec* timeout)
 {
-    if (find_xsk(sockfd) == NULL) {
+    xsk_queue* xsk = find_xsk(sockfd);
+
+    if (xsk == NULL) {
         return recvmmsg(sockfd, msgvec, vlen, flags, timeout);
     }
 
@@ -516,21 +503,60 @@ int xdp_recvmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flag
     }
 
     // TODO: timeout
+    struct xsk_shared_umem* su = xsk->su;
+
     uint32_t received = 0;
-    for (; received < vlen; received++) {
-        ssize_t ret = xdp_recvmsg(sockfd, &msgvec[received].msg_hdr, flags);
-        if (ret < 0) {
-            break;
+    while (received < vlen) {
+        uint32_t rx_idx;
+        uint32_t n = xsk_ring_cons__peek(&xsk->rx, vlen - received, &rx_idx);
+
+        if (n == 0) {
+            if ((flags & MSG_DONTWAIT) || (xsk->status_flags & O_NONBLOCK)) {
+                break;
+            }
+
+            struct pollfd fds = { xsk->fd, POLLIN };
+            poll(&fds, 1, -1);
+
+            n = xsk_ring_cons__peek(&xsk->rx, vlen - received, &rx_idx);
+            if (n == 0) {
+                break;
+            }
         }
 
-        msgvec[received].msg_len = ret;
+        for (uint32_t i = 0; i < n; i += 1) {
+            const struct xdp_desc* desc = xsk_ring_cons__rx_desc(&xsk->rx, rx_idx + i);
+            void* data = xsk_umem__get_data(xsk->buffer, xsk_umem__add_offset_to_addr(desc->addr));
+            msgvec[received + i].msg_len = copy_rx_frame(data, &msgvec[received + i].msg_hdr);
+        }
+
+        su_lock(su);
+        uint32_t fill_free = xsk_prod_nb_free(&su->fill, n);
+        uint32_t refill = (fill_free < n) ? fill_free : n;
+        uint32_t fill_idx = 0;
+        xsk_ring_prod__reserve(&su->fill, refill, &fill_idx);
+        for (uint32_t i = 0; i < refill; i += 1) {
+            const struct xdp_desc* desc = xsk_ring_cons__rx_desc(&xsk->rx, rx_idx + i);
+            *xsk_ring_prod__fill_addr(&su->fill, fill_idx + i) = xsk_umem__extract_addr(desc->addr);
+        }
+        xsk_ring_prod__submit(&su->fill, refill);
+        su_unlock(su);
+
+        xsk_ring_cons__release(&xsk->rx, n);
+
+        received += n;
 
         if (flags & MSG_WAITFORONE) {
             flags |= MSG_DONTWAIT;
         }
     }
 
-    return (received == 0 && vlen > 0) ? -1 : received;
+    if (received == 0 && vlen > 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+
+    return received;
 }
 
 ssize_t xdp_recvfrom(int sockfd, void* buf, size_t size, int flags, struct sockaddr* src_addr, socklen_t* addrlen)
