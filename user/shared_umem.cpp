@@ -55,7 +55,7 @@ static struct xsk_shared_umem* create_shared_umem(uint32_t queue_length)
     }
 
     // TX frames are first half of umem
-    for (uint32_t i = 0; i < queue_length; i += 1) {
+    for (uint32_t i = 0; i < queue_length; ++i) {
         su->tx_free[i] = (uint64_t)XSK_UMEM__DEFAULT_FRAME_SIZE * i;
     }
     su->tx_free_top = queue_length;
@@ -65,7 +65,7 @@ static struct xsk_shared_umem* create_shared_umem(uint32_t queue_length)
     uint32_t cnt = xsk_ring_prod__reserve(&su->fill, queue_length, &idx);
     assert(cnt == queue_length);
     uint64_t reladdr = (uint64_t)XSK_UMEM__DEFAULT_FRAME_SIZE * queue_length;
-    for (uint32_t i = 0; i < cnt; i += 1) {
+    for (uint32_t i = 0; i < cnt; ++i) {
         *xsk_ring_prod__fill_addr(&su->fill, idx + i) = reladdr;
         reladdr += XSK_UMEM__DEFAULT_FRAME_SIZE;
     }
@@ -104,11 +104,11 @@ int shared_umem_alloc_slot(struct xsk_shared_umem* su)
 
     int slot = 0;
     while (su->used_slots & (1u << slot)) {
-        slot += 1;
+        ++slot;
     }
 
     su->used_slots |= 1u << slot;
-    su->ref_count += 1;
+    ++su->ref_count;
 
     return slot;
 }
@@ -116,7 +116,7 @@ int shared_umem_alloc_slot(struct xsk_shared_umem* su)
 void shared_umem_free_slot(struct xsk_shared_umem* su, uint32_t ifindex, uint32_t queue, int slot)
 {
     su->used_slots &= ~(1u << slot);
-    su->ref_count -= 1;
+    --su->ref_count;
 
     if (su->ref_count == 0) {
         map_erase(&ifq_to_umem, umem_key(ifindex, queue));

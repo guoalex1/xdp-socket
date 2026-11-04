@@ -94,9 +94,9 @@ static void release_tx(struct xsk_shared_umem* su)
 {
     uint32_t idx = 0;
     int completed = xsk_ring_cons__peek(&su->comp, su->queue_length, &idx);
-    for (int i = 0; i < completed; i += 1) {
+    for (int i = 0; i < completed; ++i) {
         su->tx_free[su->tx_free_top] = *xsk_ring_cons__comp_addr(&su->comp, idx + i);
-        su->tx_free_top += 1;
+        ++su->tx_free_top;
     }
     if (completed > 0) {
         xsk_ring_cons__release(&su->comp, completed);
@@ -322,11 +322,30 @@ int xdp_connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen)
     return 0;
 }
 
+static int prepare_send_msg(const xsk_queue* xsk, const struct msghdr* msg, size_t* size, uint32_t* daddr, uint16_t* dport, char* dmac)
+{
+    *size = 0;
+    for (size_t i = 0; i < msg->msg_iovlen; ++i) {
+        *size += msg->msg_iov[i].iov_len;
+    }
+
+    if (sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr) + *size > XSK_UMEM__DEFAULT_FRAME_SIZE) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+
+    struct sockaddr_in* dest_addr = (msg->msg_name != nullptr && msg->msg_namelen >= sizeof(struct sockaddr_in))
+                                    ? (struct sockaddr_in*)msg->msg_name
+                                    : nullptr;
+    *daddr = (dest_addr == nullptr) ? xsk->daddr : dest_addr->sin_addr.s_addr;
+    *dport = (dest_addr == nullptr) ? xsk->dport : dest_addr->sin_port;
+
+    return get_mac(xsk->ifindex, xsk->saddr, xsk->smac, *daddr, dmac);
+}
+
 ssize_t xdp_sendmsg(int sockfd, const struct msghdr* msg, int flags)
 {
-    xsk_queue* xsk = find_xsk(sockfd);
-
-    if (xsk == NULL) {
+    if (find_xsk(sockfd) == NULL) {
         return sendmsg(sockfd, msg, flags);
     }
 
@@ -335,68 +354,19 @@ ssize_t xdp_sendmsg(int sockfd, const struct msghdr* msg, int flags)
         return -1;
     }
 
-    size_t size = 0;
-    for (size_t i = 0; i < msg->msg_iovlen; i++) {
-        size += msg->msg_iov[i].iov_len;
-    }
-
-    if (sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr) + size > XSK_UMEM__DEFAULT_FRAME_SIZE) {
-        errno = EMSGSIZE;
+    struct mmsghdr m = {};
+    m.msg_hdr = *msg;
+    if (xdp_sendmmsg(sockfd, &m, 1, flags) != 1) {
         return -1;
     }
 
-    struct sockaddr_in* dest_addr = (msg->msg_name != nullptr && msg->msg_namelen >= sizeof(struct sockaddr_in))
-                                    ? (struct sockaddr_in*)msg->msg_name
-                                    : nullptr;
-    uint32_t daddr = (dest_addr == nullptr) ? xsk->daddr : dest_addr->sin_addr.s_addr;
-    uint16_t dport = (dest_addr == nullptr) ? xsk->dport : dest_addr->sin_port;
-
-    char dmac[ETH_ALEN] = {0};
-    if (get_mac(xsk->ifindex, xsk->saddr, xsk->smac, daddr, dmac) != 0) {
-        return -1;
-    }
-
-    struct xsk_shared_umem* su = xsk->su;
-
-    su_lock(su);
-    release_tx(su);
-    if (su->tx_free_top == 0) {
-        su_unlock(su);
-        errno = EAGAIN;
-        return -1;
-    }
-    su->tx_free_top -= 1;
-    const uint64_t frame_offset = su->tx_free[su->tx_free_top];
-    su_unlock(su);
-
-    void* data = xsk_umem__get_data(xsk->buffer, frame_offset);
-
-    // TODO: msg_control
-    const uint32_t frame_size = setup_ipv4_pkt(data, msg->msg_iov, msg->msg_iovlen, size, daddr, dport, xsk->smac, dmac, xsk->saddr, xsk->sport);
-
-    uint32_t idx;
-    if (xsk_ring_prod__reserve(&xsk->tx, 1, &idx) == 1) {
-        struct xdp_desc* tx_desc = xsk_ring_prod__tx_desc(&xsk->tx, idx);
-        tx_desc->addr = frame_offset;
-        tx_desc->len = frame_size;
-        xsk_ring_prod__submit(&xsk->tx, 1);
-        if (xsk_ring_prod__needs_wakeup(&xsk->tx)) {
-            sendto(xsk->fd, nullptr, 0, MSG_DONTWAIT, nullptr, 0);
-        }
-        return size;
-    }
-
-    su_lock(su);
-    su->tx_free[su->tx_free_top] = frame_offset;
-    su->tx_free_top += 1;
-    su_unlock(su);
-
-    return -1;
+    return m.msg_len;
 }
 
 int xdp_sendmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flags)
 {
-    if (find_xsk(sockfd) == NULL) {
+    xsk_queue* xsk = find_xsk(sockfd);
+    if (xsk == NULL) {
         return sendmmsg(sockfd, msgvec, vlen, flags);
     }
 
@@ -405,17 +375,73 @@ int xdp_sendmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flag
         return -1;
     }
 
+    if (vlen == 0) {
+        return 0;
+    }
+
+    size_t size;
+    uint32_t daddr;
+    uint16_t dport;
+    char dmac[ETH_ALEN] = {0};
+    if (prepare_send_msg(xsk, &msgvec[0].msg_hdr, &size, &daddr, &dport, dmac) != 0) {
+        return -1;
+    }
+
+    uint32_t batch = MIN(xsk_prod_nb_free(&xsk->tx, vlen), vlen);
+
+    struct xsk_shared_umem* su = xsk->su;
+
+    su_lock(su);
+    if (su->tx_free_top < batch) {
+        release_tx(su);
+    }
+    uint32_t frames = MIN(su->tx_free_top, batch);
+    uint32_t idx = 0;
+    xsk_ring_prod__reserve(&xsk->tx, frames, &idx);
+    for (uint32_t i = 0; i < frames; ++i) {
+        --su->tx_free_top;
+        xsk_ring_prod__tx_desc(&xsk->tx, idx + i)->addr = su->tx_free[su->tx_free_top];
+    }
+    su_unlock(su);
+
+    if (frames == 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+
     uint32_t sent = 0;
-    for (; sent < vlen; sent++) {
-        ssize_t ret = xdp_sendmsg(sockfd, &msgvec[sent].msg_hdr, flags);
-        if (ret < 0) {
+    for (; sent < frames; ++sent) {
+        struct msghdr* msg = &msgvec[sent].msg_hdr;
+        if (sent > 0 && prepare_send_msg(xsk, msg, &size, &daddr, &dport, dmac) != 0) {
             break;
         }
 
-        msgvec[sent].msg_len = ret;
+        struct xdp_desc* tx_desc = xsk_ring_prod__tx_desc(&xsk->tx, idx + sent);
+        void* data = xsk_umem__get_data(xsk->buffer, tx_desc->addr);
+
+        // TODO: msg_control
+        tx_desc->len = setup_ipv4_pkt(data, msg->msg_iov, msg->msg_iovlen, size, daddr, dport, xsk->smac, dmac, xsk->saddr, xsk->sport);
+        msgvec[sent].msg_len = size;
     }
 
-    return (sent == 0 && vlen > 0) ? -1 : sent;
+    if (sent < frames) {
+        su_lock(su);
+        for (uint32_t i = sent; i < frames; ++i) {
+            su->tx_free[su->tx_free_top] = xsk_ring_prod__tx_desc(&xsk->tx, idx + i)->addr;
+            ++su->tx_free_top;
+        }
+        su_unlock(su);
+
+        // TODO: replace with xsk_ring_prod__cancel when available
+        xsk->tx.cached_prod -= frames - sent; // cancel unused reserved slots
+    }
+
+    xsk_ring_prod__submit(&xsk->tx, sent);
+    if (xsk_ring_prod__needs_wakeup(&xsk->tx)) {
+        sendto(xsk->fd, nullptr, 0, MSG_DONTWAIT, nullptr, 0);
+    }
+
+    return sent;
 }
 
 ssize_t xdp_sendto(int sockfd, const void* buf, size_t size, int flags, const struct sockaddr* dest_addr, socklen_t addrlen)
@@ -529,7 +555,7 @@ int xdp_recvmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flag
             }
         }
 
-        for (uint32_t i = 0; i < n; i += 1) {
+        for (uint32_t i = 0; i < n; ++i) {
             const struct xdp_desc* desc = xsk_ring_cons__rx_desc(&xsk->rx, rx_idx + i);
             void* data = xsk_umem__get_data(xsk->buffer, xsk_umem__add_offset_to_addr(desc->addr));
             msgvec[received + i].msg_len = copy_rx_frame(data, &msgvec[received + i].msg_hdr);
@@ -539,7 +565,7 @@ int xdp_recvmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flag
         uint32_t refill = MIN(xsk_prod_nb_free(&su->fill, n), n);
         uint32_t fill_idx = 0;
         xsk_ring_prod__reserve(&su->fill, refill, &fill_idx);
-        for (uint32_t i = 0; i < refill; i += 1) {
+        for (uint32_t i = 0; i < refill; ++i) {
             const struct xdp_desc* desc = xsk_ring_cons__rx_desc(&xsk->rx, rx_idx + i);
             *xsk_ring_prod__fill_addr(&su->fill, fill_idx + i) = xsk_umem__extract_addr(desc->addr);
         }
