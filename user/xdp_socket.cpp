@@ -24,6 +24,11 @@
 #define TESTING_ENABLE_ASSERTIONS 1
 #include "syscall_macro.h"
 
+#define MIN(a, b) \
+({ __typeof__ (a) _a = (a); \
+    __typeof__ (b) _b = (b); \
+  _a <= _b ? _a : _b; })
+
 struct xsk_queue {
     struct xsk_ring_prod tx;
     struct xsk_ring_cons rx;
@@ -441,7 +446,7 @@ static size_t copy_rx_frame(void* data, struct msghdr* msg)
     size_t copied = 0;
     for (size_t i = 0; i < msg->msg_iovlen && copied < payload_size; ++i) {
         size_t remaining = payload_size - copied;
-        size_t size = msg->msg_iov[i].iov_len < remaining ? msg->msg_iov[i].iov_len : remaining;
+        size_t size = MIN(msg->msg_iov[i].iov_len, remaining);
         memcpy(msg->msg_iov[i].iov_base, payload + copied, size);
         copied += size;
     }
@@ -457,7 +462,7 @@ static size_t copy_rx_frame(void* data, struct msghdr* msg)
         sin.sin_addr.s_addr = iph->saddr;
         sin.sin_port = udph->source;
 
-        size_t copy_len = (msg->msg_namelen < sizeof(struct sockaddr_in)) ? msg->msg_namelen : sizeof(struct sockaddr_in);
+        size_t copy_len = MIN(msg->msg_namelen, sizeof(struct sockaddr_in));
         memcpy(msg->msg_name, &sin, copy_len);
         msg->msg_namelen = sizeof(struct sockaddr_in);
     }
@@ -531,8 +536,7 @@ int xdp_recvmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flag
         }
 
         su_lock(su);
-        uint32_t fill_free = xsk_prod_nb_free(&su->fill, n);
-        uint32_t refill = (fill_free < n) ? fill_free : n;
+        uint32_t refill = MIN(xsk_prod_nb_free(&su->fill, n), n);
         uint32_t fill_idx = 0;
         xsk_ring_prod__reserve(&su->fill, refill, &fill_idx);
         for (uint32_t i = 0; i < refill; i += 1) {
