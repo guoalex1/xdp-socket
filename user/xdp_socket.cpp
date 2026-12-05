@@ -432,8 +432,7 @@ int xdp_sendmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flag
         }
         su_unlock(su);
 
-        // TODO: replace with xsk_ring_prod__cancel when available
-        xsk->tx.cached_prod -= frames - sent; // cancel unused reserved slots
+        xsk_ring_prod__cancel(&xsk->tx, frames - sent);
     }
 
     xsk_ring_prod__submit(&xsk->tx, sent);
