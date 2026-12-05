@@ -690,9 +690,9 @@ int xdp_fcntl(int fd, int cmd, ...)
             }
             case F_SETFL: {
                 int flags = va_arg(args, int);
-                xsk->status_flags |= flags;
+                xsk->status_flags = flags;
                 result = 0;
-                return flags;
+                break;
             }
             default: {
                 errno = EINVAL;
